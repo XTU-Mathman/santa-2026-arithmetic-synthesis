@@ -1,0 +1,23 @@
+# Build outputs & caches
+__pycache__/
+*.pyc
+bin/
+obj/
+*.exe
+*.out
+.vs/
+.vscode/
+
+# Large competition CSVs (download from Kaggle)
+*.csv
+!sample_metrics.csv
+
+# LaTeX intermediates
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.fls
+report/*.fdb_latexmk
+report/overleaf_upload.zip
+report/overleaf_upload_cn.zip
