@@ -1,0 +1,167 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!55!black,
+    citecolor=blue!55!black,
+    urlcolor=blue!55!black
+}
+
+\newtheorem{definition}{Definition}
+
+\title{\textbf{Iterative Constructive Program Synthesis and Value-DAG Optimization for Bounded-Register Arithmetic Circuits}\\[0.4em]
+\large Technical Report on the Santa 2026 -- The Elf Calculator Benchmark}
+
+\author{JiuYin Zhang \\
+\small XiangTan University}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present an iterative, from-scratch constructive synthesis pipeline for minimizing straight-line arithmetic programs over strictly positive integers on a 48-register machine, evaluated on all 1,000 scored instances of the Kaggle \textit{Santa 2026 -- The Elf Calculator} benchmark. Starting from a balanced-radix Horner baseline (V1: 329,940 instructions), we systematically identify and remove structural bottlenecks across four subsequent iterations: 2D balanced radices with prefix-trie sharing and affine/factor minimum spanning trees (V2: 287,491; 982/1,000 puzzles improved), three-tier product tables with backward beam search and cache-aware MST scheduling (V3: 224,701; 953/1,000 improved), a 16-thread native C\# engine combining 0/1/2-op meet-in-the-middle search, deterministic 64-bit Miller--Rabin/Pollard--Rho factorization, continued-fraction trunk mining, and static single-assignment intermediate capture (V4: 195,518; 1,000/1,000 improved over V3), and a global Value-DAG backend pass performing common subexpression elimination, 1-step short-circuiting, and Belady farthest-next-use 48-register allocation (V4+DAG: 192,119; 864/1,000 improved, 0 regressions). Every program is checked by an exact 128-bit verifier. Relative to the official baseline (1,490,379), our pipeline reduces total instruction count by 87.1\% (and by 41.8\% from V1 to V4+DAG).
+\end{abstract}
+
+\section{Problem Formulation}
+
+Each instance of the benchmark is defined by a tuple $(S, T, L, R)$, where $S \subset \mathbb{Z}_{>0}$ is a list of initial register values ($|S| \le R$), $T \subset \mathbb{Z}_{>0}$ is an unordered target set ($|T| \le 40$), $L \le 10^{18}$ is an upper value limit, and $R = 48$ is the fixed number of registers.
+
+\begin{definition}[Valid Arithmetic Program]
+A program $P = (I_1, \dots, I_m)$ is a sequence of four-tuples $I_k = (\mathrm{op}_k, a_k, b_k, d_k)$ with $\mathrm{op}_k \in \{+, -, \times, /\}$ and $a_k, b_k, d_k \in \{0, \dots, R-1\}$. Initially, $r_i = S_i$ for $0 \le i < |S|$ and all other registers are empty. At each step $k$, both source registers $r_{a_k}$ and $r_{b_k}$ must be initialized, and $v_k = r_{a_k} \,\mathrm{op}_k\, r_{b_k}$ must satisfy:
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item $v_k \in \mathbb{Z}$ and $1 \le v_k \le L$ (requiring $r_{a_k} > r_{b_k}$ for subtraction and $r_{b_k} \mid r_{a_k}$ for exact division);
+    \item after updating $r_{d_k} \leftarrow v_k$, the set of all generated values $V(P) = S \cup \{v_1, \dots, v_m\}$ covers $T \subseteq V(P)$.
+\end{enumerate}
+The benchmark score is the sum of instruction counts $\sum_{i=1}^{1000} |P_i|$ across all 1,000 instances.
+\end{definition}
+
+Algorithmically, this couples multi-target addition-subtraction-multiplication-division chains with a register-allocation constraint: a Value-DAG $G = (V, E)$ can be emitted without recomputation if and only if some topological ordering of $G$ has maximum live-set size at most $R = 48$.
+
+An information-theoretic count frames the scaling regime. With $c \approx 35$ live constants, a single binary instruction chooses among $\binom{c}{2} \cdot 4 \approx 2.4 \times 10^3$ combinations ($\approx 11.2$ bits of entropy). Naive fixed-radix synthesis spends 10--15 instructions per 60-bit target, whereas exploiting algebraic structure (factorization, shared prefixes, and cross-target deltas) steadily compresses this cost toward the entropy bound.
+
+\section{Iterative Solver Design and Progression (V1 to V4+DAG)}
+
+Every solver version was designed, implemented, and verified independently from scratch. Table~\ref{tab:progression} summarizes verified totals across all 1,000 scored instances, and Table~\ref{tab:transitions} details the pairwise gains of each iteration.
+
+\begin{table}[htbp]
+\centering
+\caption{Verified instruction counts across all 1,000 scored puzzles (\texttt{puzzles.csv}). All submissions pass exact rule verification (bounds, divisibility, register initialization, target coverage).}
+\label{tab:progression}
+\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Version & Core Mechanism & Total Steps & Mean & Median & P90 & Max & Runtime \\
+\midrule
+Sample & Official baseline & 1,490,379 & 1490.38 & 1593.0 & 2346 & 2873 & --- \\
+V1 & Multi-base \& balanced base-90 Horner (Python) & 329,940 & 329.94 & 352.5 & 494 & 609 & 1.25\,s \\
+V2 & 2D balanced base + prefix trie + affine/factor MST & 287,491 & 287.49 & 302.5 & 441 & 527 & 26.2\,s \\
+V3 & 3-tier product table + backward beam + cache MST & 224,701 & 224.70 & 235.5 & 339 & 407 & $\sim$3\,min \\
+V4 & 16-thread C\# (MITM, Pollard--Rho, CF, SSA) & 195,518 & 195.52 & 204.0 & 314 & 383 & 8\,m 06\,s \\
+\textbf{V4+DAG} & \textbf{Global Value-DAG CSE + Belady allocation} & \textbf{192,119} & \textbf{192.12} & \textbf{198.0} & \textbf{310} & \textbf{381} & \textbf{+8.66\,s} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Step-by-step transition breakdown across all 1,000 scored puzzles, showing the exact number of puzzles strictly improved, tied, or regressed at each iteration.}
+\label{tab:transitions}
+\small
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+Transition & Steps Saved & Improved & Tied & Regressed & Primary Bottleneck Removed \\
+\midrule
+Sample $\to$ V1 & $-1,160,439$ & 1,000 & 0 & 0 & Replaced unary/binary expansion with balanced base-90 \\
+V1 $\to$ V2 & $-42,449$ & 982 & 11 & 7 & Eliminated repeated high-order prefixes and near-target gaps \\
+V2 $\to$ V3 & $-62,790$ & 953 & 10 & 37 & Replaced fixed radix with adaptive divisor/remainder beam \\
+V3 $\to$ V4 & $-29,183$ & \textbf{1,000} & 0 & 0 & Removed Python speed cap; added 64-bit factoring, MITM, SSA \\
+V4 $\to$ V4+DAG & $-3,399$ & 864 & 136 & 0 & Eliminated duplicate nodes and static register partitioning \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig1_progression.pdf}
+\caption{Total instruction count across all 1,000 scored puzzles from the official baseline through all five constructive iterations (V1--V4+DAG).}
+\label{fig:prog}
+\end{figure}
+
+\subsection{Iteration 1 (V1): Multi-Base and Balanced Base-90 Horner}
+V1 establishes a fast, verified constructive baseline in Python. If $1 \notin S$, it synthesizes $1 = s/s$ from any seed $s \in S$, populates a compact digit table $\{1, \dots, 45\}$ and radix $B = 90$ in pinned registers, and evaluates each target $t \in T$ via signed balanced-radix Horner expansion:
+\[
+t = \sum_{j=0}^{k} d_j B^j, \qquad d_j \in \{-45, \dots, 45\},
+\]
+using $+$ or $-$ according to the sign of $d_j$ and skipping zero digits. Because a fixed base-90 setup wastes instructions on small-magnitude puzzles, V1 evaluates several smaller candidate bases per instance and selects the shortest verified program. This drops the total from 1,490,379 to 329,940 instructions in 1.25\,s.
+
+\subsection{Iteration 2 (V2): 2D Balanced Base, Prefix Trie, and Affine/Factor MST}
+Diagnosing V1 revealed two major inefficiencies: (i) evaluating a 60-bit target in base 90 still requires $\approx 10$ Horner stages, and (ii) targets are synthesized completely independently. V2 introduces:
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{2D factorized balanced radix ($B \approx 2070$)}: Rather than storing hundreds of digits in registers, V2 synthesizes digits on the fly from a small 2D table ($a \cdot b \pm c$), halving the Horner depth while staying well within the 48-register budget.
+    \item \textbf{Prefix-trie sharing and target-graph MST}: High-order base-$B$ prefixes shared by multiple targets are merged into a trie and computed once. In parallel, V2 computes pairwise affine and multiplicative costs ($|t_i - t_j|$, exact ratios $t_i / t_j$, and remainders) to construct a minimum spanning tree (MST) over $T$, synthesizing close targets as short offsets from earlier targets.
+\end{enumerate}
+\textit{Engineering note}: An initial prototype ran full Horner cost estimation inside the $O(|T|^2)$ MST edge loop, pushing runtime above 60\,s. Adding a bit-length pruning bound on $|t_i - t_j|$ cut total runtime to 26.2\,s while improving 982/1,000 puzzles (total: 287,491).
+
+\subsection{Iteration 3 (V3): Three-Tier Product Table, Backward Beam Search, and Cache MST}
+V2 remained constrained by a single global radix $B$. V3 replaces fixed-radix Horner with an adaptive search over a three-tier constant table (small integers, pairwise products, and powers) pinned in 30 registers, reserving 16 registers as a dynamic cache of previously built targets/intermediates and 2 registers as scratch space. For each target or MST difference $\Delta$, V3 runs a backward beam search that checks exact divisibility against table entries and tracks lowest-cost remainders $r = t - q \cdot m$ in both directions. Parallelized across 15 Python worker processes, V3 improves 953/1,000 puzzles over V2 and reaches 224,701 instructions (224,546 when ensembled with V1--V2).
+
+\subsection{Iteration 4 (V4): Native 16-Thread C\# Engine (MITM, Pollard--Rho, CF, SSA)}
+Profiling V3 showed that Python interpreter overhead bounded beam width and prevented exact 60-bit integer factorization. We rewrote the solver in native C\# (.NET 11, 16 threads) with four new algorithmic components:
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{Static + Dynamic 0/1/2-Op Meet-in-the-Middle (MITM)}: A static two-op table over pinned constants is built once per puzzle (avoiding GC pressure from rebuilding a 250k-entry hash table per MST step), paired with an $O(|L|)$ dynamic lookup against live cached values.
+    \item \textbf{Deterministic 64-bit Miller--Rabin and Pollard--Rho Factorization}: Every target and small difference $\Delta$ is factored into prime powers to extract balanced divisors near $\sqrt{t}$, splitting 60-bit targets into two $\approx 30$-bit subproblems. (An early bug mutated the divisor list while iterating over it, producing invalid non-divisors on \texttt{practice\_0110}; separating full divisor enumeration from symmetry normalization fixed the issue.)
+    \item \textbf{Continued-Fraction Hidden-Trunk Mining}: Convergent denominators of ratios $t_i / t_j$ expose compact multiplicative bridges $q \cdot t_i \approx p \cdot t_j$ on linearly or rationally correlated target families that raw difference MSTs miss.
+    \item \textbf{SSA Intermediate Capture and Dead Code Elimination}: Every intermediate register value produced during beam search is captured into the live value pool at zero extra instruction cost, followed by a backward reachability pass removing unused operations.
+\end{enumerate}
+V4 strictly beats V3 on \textbf{all 1,000/1,000 puzzles} (0 ties, 0 regressions), lowering total instructions from 224,701 to 195,518 in 8\,m 06\,s.
+
+\subsection{Iteration 5 (V4+DAG): Global Value-DAG CSE, Short-Circuiting, and Belady Allocation}
+Because V4 synthesizes targets sequentially under a static register partition, it can recompute identical values or hold dead values in pinned slots. We implemented a backend compiler pass (\texttt{v4\_dag\_opt.py}) that lifts any valid program into a canonical Value-DAG:
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{Global Common Subexpression Elimination (CSE)}: Identical values produced at different points in the program are merged to their first defining node.
+    \item \textbf{1-Step Short-Circuiting}: For each node $v$ whose parents have out-degree 1, we test whether $v$ is directly derivable in one operation from earlier live nodes, strictly shrinking the DAG. (An initial version allowed $v$ to rediscover its own killable parent pair, causing an infinite loop; excluding killable single-use parents and requiring a strict node-count drop resolved this cleanly.)
+    \item \textbf{Belady Farthest-Next-Use 48-Register Reallocation}: On the compacted topological order, registers are assigned by evicting the live value whose next use is farthest in the future (optimal for spill-free straight-line code), with automatic fallback to the verified V4 program if peak liveness exceeds 48.
+\end{enumerate}
+Running in 8.66\,s across all 1,000 puzzles, this pass saves 3,399 additional instructions, strictly improving 864/1,000 puzzles with 0 regressions and achieving our final from-scratch total of \textbf{192,119}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig2_distributions.pdf}
+\caption{(a) Empirical CDF of per-puzzle instruction counts shifting left across all five iterations (V1--V4+DAG). (b) Distribution of per-puzzle savings from the Value-DAG + Belady backend pass (864/1,000 improved, max 14 steps saved, 0 regressions).}
+\label{fig:dist}
+\end{figure}
+
+\section{Scaling Analysis Across Puzzle Regimes}
+
+Figure~\ref{fig:scale} evaluates how each iteration scales with the total target information budget $\sum_{t \in T} \lceil \log_2 t \rceil$ and target magnitude regime.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig3_scaling.pdf}
+\caption{(a) Per-puzzle instructions vs. total target bit-budget for V1, V3, and V4+DAG. (b) Mean instructions per target across four magnitude regimes from V1 through V4+DAG.}
+\label{fig:scale}
+\end{figure}
+
+Three quantitative trends summarize the progression:
+\begin{itemize}[nosep, leftmargin=1.6em]
+    \item \textbf{Consistent slope compression}: V1 scales tightly along $\approx 0.32$ instructions/bit across all puzzle sizes. V3 lowers this to $\approx 0.21$ instructions/bit, and V4+DAG reaches $\approx 0.18$ instructions/bit while breaking well below the linear trend on structured puzzles via Pollard--Rho factorization and continued-fraction bridges.
+    \item \textbf{Uniform gains across all magnitude regimes}: In the $\le 24$-bit regime, mean cost drops from 6.6 (V1) to 3.7 instructions/target (V4+DAG). In the hardest 53--60 bit regime, mean cost drops from 15.1 (V1) to 12.6 (V2), 10.0 (V3), and 8.7 instructions/target (V4+DAG).
+    \item \textbf{Value-DAG backend complementarity}: Even after aggressive SSA capture in V4, decoupling synthesis from register allocation via Belady's algorithm removes up to 14 instructions on individual puzzles (mean 3.40 steps/puzzle) in under 9 seconds total.
+\end{itemize}
+
+\section{Conclusion and Future Work}
+
+Through five tightly coupled iterations combining number-theoretic decomposition (balanced radices, 64-bit Pollard--Rho factorization, continued fractions), combinatorial search (MST scheduling, 2-op MITM, backward beam search), and compiler backend optimization (global Value-DAG CSE and Belady 48-register allocation), we reduced total instruction count on the 1,000-puzzle Santa 2026 benchmark by 87.1\% (1,490,379 to 192,119) entirely from scratch. A natural next step for constructive synthesis is replacing the static pinned constant pool with a jointly optimized multi-target backbone (e.g., global Value-DAG large-neighborhood search over shared intermediate multipliers) to further narrow the gap toward the information-theoretic entropy limit on 60-bit random instances.
+
+\end{document}

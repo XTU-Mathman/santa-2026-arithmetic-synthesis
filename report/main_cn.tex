@@ -1,0 +1,167 @@
+% 编译方式：Overleaf 左上角 Menu -> Compiler 选择 XeLaTeX
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!55!black,
+    citecolor=blue!55!black,
+    urlcolor=blue!55!black
+}
+
+\newtheorem{definition}{定义}
+
+\title{\textbf{有限寄存器约束下算术电路的迭代构造综合与 Value-DAG 优化}\\[0.4em]
+\large Santa 2026 -- The Elf Calculator 基准测试项目技术报告}
+
+\author{JiuYin Zhang \\
+\small 湘潭大学（XiangTan University）}
+
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文研究 48 寄存器受限模型下正整数无分支算术程序的最短指令综合问题，并在 Kaggle \textit{Santa 2026 -- The Elf Calculator} 基准的全部 1,000 道正式评分题上进行评测。从零开始，我们围绕瓶颈诊断与结构分解，完成了五轮递进式算法迭代：多进制与平衡 90 进制 Horner 展开（V1：329,940 步）、二维平衡进制与前缀树共享及仿射/因子最小生成树（V2：287,491 步，改进 982/1,000 题）、三级乘积表与逆向束搜索及缓存调度 MST（V3：224,701 步，改进 953/1,000 题）、16 线程原生 C\# 求解引擎（融合 0/1/2 步双向搜索 MITM、64-bit 确定性 Miller--Rabin 与 Pollard--Rho 质因数分解、连分数隐藏主干挖掘及 SSA 中间值捕获，V4：195,518 步，全部 1,000/1,000 题严格超越 V3），以及全局 Value-DAG 后端编译优化（公共子表达式消除、1 步短路重写与 Belady 最远下一次使用 48 寄存器重分配，V4+DAG：192,119 步，进一步改进 864/1,000 题且 0 回退）。所有提交均通过精确 128-bit 本地验证器校验；相较官方基线（1,490,379 步），全自研构造流水线将总指令数降低了 87.1\%（较 V1 降低 41.8\%）。
+\end{abstract}
+
+\section{问题形式化建模}
+
+基准测试包含 1,000 道独立算术综合实例，每道题由四元组 $(S, T, L, R)$ 给出，其中 $S \subset \mathbb{Z}_{>0}$ 为初始寄存器数值列表（$|S| \le R$），$T \subset \mathbb{Z}_{>0}$ 为无序目标数集合（$|T| \le 40$），$L \le 10^{18}$ 为数值上界，$R = 48$ 为固定寄存器数量。
+
+\begin{definition}[合法算术程序]
+合法程序 $P = (I_1, \dots, I_m)$ 由指令四元组 $I_k = (\mathrm{op}_k, a_k, b_k, d_k)$ 组成，其中 $\mathrm{op}_k \in \{+, -, \times, /\}$ 且 $a_k, b_k, d_k \in \{0, \dots, R-1\}$。初始状态为 $r_i = S_i$（$0 \le i < |S|$），其余寄存器为空。在第 $k$ 步，两个源寄存器 $r_{a_k}, r_{b_k}$ 均须已初始化，且运算结果 $v_k = r_{a_k} \,\mathrm{op}_k\, r_{b_k}$ 须满足：
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item $v_k \in \mathbb{Z}$ 且 $1 \le v_k \le L$（减法须满足 $r_{a_k} > r_{b_k}$，除法须满足整除 $r_{b_k} \mid r_{a_k}$）；
+    \item 执行 $r_{d_k} \leftarrow v_k$ 后，程序历史生成值集合 $V(P) = S \cup \{v_1, \dots, v_m\}$ 完整覆盖目标集 $T \subseteq V(P)$。
+\end{enumerate}
+评测指标为全部 1,000 道题的总指令步数 $\sum_{i=1}^{1000} |P_i|$（越低越好）。
+\end{definition}
+
+从组合优化与编译原理视角看，该问题将 NP-hard 的多目标加减乘除链综合与硬寄存器压力约束耦合在一起：一个计算图（Value-DAG）$G = (V, E)$ 能够在不重算中间值的前提下合法生成，当且仅当存在某个拓扑序使其最大同时活跃节点数不超过 $R = 48$。
+
+从信息论角度估计 60-bit 大数区间难度：若常驻约 $c \approx 35$ 个常数，单条二元指令可从 $\binom{c}{2}\cdot 4 \approx 2.4 \times 10^3$ 种组合中选择（约 $11.2$ bit 信息熵）。固定进制朴素展开每个 60-bit 目标需耗费 10--15 步，而借助质因数分解、公共前缀复用与目标间差值桥接，可逐步压缩单目标平均开销。
+
+\section{五轮迭代求解器设计与演进（V1 至 V4+DAG）}
+
+以下五个版本均从零独立设计与实现。表~\ref{tab:progression} 汇总了 1,000 道正式评分题的验证总分，表~\ref{tab:transitions} 统计了每一轮迭代的逐题净改进与核心消除的瓶颈。
+
+\begin{table}[htbp]
+\centering
+\caption{1,000 道正式评分题（\texttt{puzzles.csv}）的精确验证结果。所有程序均通过上下界、整除性、寄存器初始化与目标覆盖率检验。}
+\label{tab:progression}
+\small
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+版本 & 核心算法机制 & 总步数 & 均值 & 中位数 & P90 & 最大值 & 耗时 \\
+\midrule
+Sample & 官方样例基线 & 1,490,379 & 1490.38 & 1593.0 & 2346 & 2873 & --- \\
+V1 & 多进制与平衡 90 进制 Horner（Python） & 329,940 & 329.94 & 352.5 & 494 & 609 & 1.25\,s \\
+V2 & 二维平衡进制 + 前缀树 + 仿射/因子 MST & 287,491 & 287.49 & 302.5 & 441 & 527 & 26.2\,s \\
+V3 & 三级乘积表 + 逆向束搜索 + 16 槽缓存 MST & 224,701 & 224.70 & 235.5 & 339 & 407 & $\sim$3\,min \\
+V4 & 16 线程 C\#（MITM、Pollard--Rho、连分数、SSA） & 195,518 & 195.52 & 204.0 & 314 & 383 & 8\,m 06\,s \\
+\textbf{V4+DAG} & \textbf{全局 Value-DAG CSE + Belady 寄存器分配} & \textbf{192,119} & \textbf{192.12} & \textbf{198.0} & \textbf{310} & \textbf{381} & \textbf{+8.66\,s} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{相邻版本间的逐题演进明细（1,000 道正式题），展示每轮迭代严格变短、持平与变长的题数及关键瓶颈突破。}
+\label{tab:transitions}
+\small
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+迭代跃迁 & 净降步数 & 变短题数 & 持平 & 变长 & 消除的主要瓶颈 \\
+\midrule
+Sample $\to$ V1 & $-1,160,439$ & 1,000 & 0 & 0 & 用平衡 90 进制 Horner 替代低效展开 \\
+V1 $\to$ V2 & $-42,449$ & 982 & 11 & 7 & 消除重复高位前缀与邻近目标的重复构造 \\
+V2 $\to$ V3 & $-62,790$ & 953 & 10 & 37 & 用自适应因子/余数束搜索替代固定单一进制 \\
+V3 $\to$ V4 & $-29,183$ & \textbf{1,000} & 0 & 0 & 突破 Python 算力瓶颈，引入 64-bit 分解与 MITM/SSA \\
+V4 $\to$ V4+DAG & $-3,399$ & 864 & 136 & 0 & 消除全局重复节点与静态寄存器分区限制 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig1_progression.pdf}
+\caption{1,000 道正式评分题从官方样例基线到五轮自研迭代（V1--V4+DAG）的总指令步数下降轨迹。}
+\label{fig:prog}
+\end{figure}
+
+\subsection{迭代 1（V1）：多进制与平衡 90 进制 Horner 展开}
+V1 用 Python 构建了快速可靠的基线：若初始集不含 $1$，通过 $s/s$ 构造 $1$，在固定寄存器中预置数字表 $\{1, \dots, 45\}$ 与基数 $B = 90$，再将每个目标 $t \in T$ 展开为带符号平衡 90 进制：
+\[
+t = \sum_{j=0}^{k} d_j B^j, \qquad d_j \in \{-45, \dots, 45\},
+\]
+按 $d_j$ 的正负号以 Horner 规则做加减并跳过零位。针对小数值题建表开销过大的问题，V1 对每道题尝试多种候选基数并取最短合法程序，在 1.25\,s 内将总步数由 1,490,379 降至 329,940。
+
+\subsection{迭代 2（V2）：二维平衡进制、前缀树共享与仿射/因子 MST}
+V1 的两个明显瓶颈是：60-bit 目标在 90 进制下仍需约 10 轮乘加，且各目标完全独立构造。V2 提出两项改进：
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{二维因式分解平衡进制（$B \approx 2070$）}：不直接缓存上百个数字，而是利用小型二维表按 $a \cdot b \pm c$ 动态合成数字，在 48 寄存器约束内将 60-bit 目标的 Horner 深度减半。
+    \item \textbf{前缀树共享与目标图最小生成树（MST）}：将共享高阶 $B$ 进制前缀的目标组织成前缀树只算一次；同时计算目标间两两仿射与整除距离（$|t_i - t_j|$、精确比值与余数），通过 MST 优先从已生成目标出发以短差值合成邻近目标。
+\end{enumerate}
+\textit{工程调试记录}：初版在 $O(|T|^2)$ MST 构边循环内直接调用完整 Horner 估价导致总耗时超过 60\,s；加入基于 $|t_i - t_j|$ 比特长度的剪枝上界后，耗时压缩至 26.2\,s，982/1,000 题净降（总分 287,491）。
+
+\subsection{迭代 3（V3）：三级乘积表、逆向束搜索与缓存感知 MST}
+V2 仍受限于全局单一基数。V3 将 30 个寄存器固定为三级常数表（小整数、两两乘积与幂次），16 个寄存器作为动态缓存保存已合成的目标与中间值，2 个寄存器作为临时工作区。对每个目标或 MST 差值 $\Delta$，V3 运行逆向束搜索（Backward Beam Search），枚举常数表中的整除与双向最小余数 $r = t - q \cdot m$。经 15 进程并行化后，V3 在 953/1,000 题上超越 V2，总步数降至 224,701（与 V1--V2 融合为 224,546）。
+
+\subsection{迭代 4（V4）：16 线程原生 C\# 求解引擎（MITM、Pollard--Rho、连分数、SSA）}
+性能剖析表明，Python 解释器开销限制了束宽并阻碍了 60-bit 大数精确分解。我们用原生 C\#（.NET 11，16 线程）重写求解器并新增四项核心算法：
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{静态 + 动态 0/1/2 步双向搜索（MITM）}：每题仅构建一次基于常驻常数的静态两步查表（消除在 MST 每步重建 25 万条哈希表的 GC 瓶颈），并叠加针对活跃缓存值的 $O(|L|)$ 动态两步查询。
+    \item \textbf{64-bit 确定性 Miller--Rabin 素性测试与 Pollard--Rho 分解}：对每个目标及小差值做精确素因子分解，提取接近 $\sqrt{t}$ 的均衡因子，将 60-bit 难题拆分为两个约 30-bit 的子问题。（早期曾在遍历因子列表时原地追加 $n/d$，导致 \texttt{practice\_0110} 出现非法非因子；将完整因子枚举与对称归一化分离后彻底修复。）
+    \item \textbf{连分数隐藏主干挖掘}：计算目标比值 $t_i/t_j$ 的连分数渐近分母，挖掘普通差值 MST 无法发现的线性/有理递推桥接 $q \cdot t_i \approx p \cdot t_j$。
+    \item \textbf{SSA 中间值零开销捕获与死代码消除}：将束搜索中顺带产生的所有中间寄存器值记入活跃池供后续目标复用，最后通过逆向可达性遍历删除无用指令。
+\end{enumerate}
+V4 在\textbf{全部 1,000/1,000 道题}上严格击败 V3（0 持平、0 回退），8 分 06 秒内将总步数降至 195,518。
+
+\subsection{迭代 5（V4+DAG）：全局 Value-DAG CSE、1 步短路与 Belady 寄存器分配}
+由于 V4 逐目标生成指令且采用静态寄存器分区，程序仍存在跨目标重复计算与死寄存器滞留。我们实现了独立的编译器后端优化遍（\texttt{v4\_dag\_opt.py}），将合法程序提升为规范 Value-DAG：
+\begin{enumerate}[nosep, leftmargin=1.8em]
+    \item \textbf{全局公共子表达式消除（CSE）}：将全程序重复出现的相同数值合并至其首次定义节点。
+    \item \textbf{1 步短路重写}：对父节点出度为 1 的节点 $v$，尝试直接由更早的活跃节点一步生成 $v$ 以严格缩减节点数。（初版曾允许 $v$ 重新匹配自身可消除父节点对引发死循环；排除可消除单用途父节点并强制节点数严格下降后彻底解决。）
+    \item \textbf{Belady 最远下一次使用 48 寄存器重分配}：在压缩后的拓扑序上优先淘汰下一次使用距离最远的活跃值（无溢出无分支代码的最优寄存器分配策略）；若峰值活跃数超过 48 则安全回退至验证通过的 V4 原程序。
+\end{enumerate}
+该后端遍对全部 1,000 题仅耗时 8.66\,s，净省 3,399 步，864/1,000 题严格变短且 0 回退，最终全自研成绩达到 \textbf{192,119} 步。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig2_distributions.pdf}
+\caption{（a）五轮迭代（V1--V4+DAG）逐题指令步数的经验累积分布函数（CDF）持续左移；（b）Value-DAG + Belady 后端遍的逐题净省步数分布（864/1,000 题改进，单题最高省 14 步，0 回退）。}
+\label{fig:dist}
+\end{figure}
+
+\section{不同题目规模与量级下的缩放分析}
+
+图~\ref{fig:scale} 展示了各轮迭代随总目标信息量 $\sum_{t \in T} \lceil \log_2 t \rceil$ 与目标数值量级的缩放规律。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig3_scaling.pdf}
+\caption{（a）V1、V3 与 V4+DAG 单题步数随总目标比特信息量的线性缩放关系；（b）四个数值量级区间下各版本题均单目标指令开销对比。}
+\label{fig:scale}
+\end{figure}
+
+主要定量结论如下：
+\begin{itemize}[nosep, leftmargin=1.6em]
+    \item \textbf{信息压缩斜率持续下降}：V1 紧密贴合约 $0.32$ 步/bit 的线性斜率；V3 降至约 $0.21$ 步/bit；V4+DAG 进一步压至约 $0.18$ 步/bit，并在存在代数结构的题目上借助 Pollard--Rho 与连分数显著突破线性下界。
+    \item \textbf{全量级区间一致增益}：在 $\le 24$ bit 区间，平均单目标步数由 6.6（V1）降至 3.7（V4+DAG）；在最困难的 53--60 bit 区间，单目标步数由 15.1（V1）依次降至 12.6（V2）、10.0（V3）和 8.7（V4+DAG）。
+    \item \textbf{前端综合与后端分配的互补性}：即便 V4 已做激进 SSA 捕获，通过 Value-DAG 将计算图综合与 Belady 寄存器分配解耦，仍在 9 秒内平均每题再省 3.40 步（最高单题省 14 步）。
+\end{itemize}
+
+\section{总结与展望}
+
+通过五轮紧密衔接的独立迭代——结合数论分解（平衡进制、64-bit Pollard--Rho、连分数）、组合搜索（MST 调度、两步 MITM、逆向束搜索）与编译后端优化（全局 Value-DAG CSE、Belady 48 寄存器分配）——我们在 Santa 2026 全部 1,000 道题上从零将总指令数压缩了 87.1\%（1,490,379 至 192,119）。后续构造综合的一个自然方向，是以面向多目标联合优化的动态主干（如基于 Value-DAG 的全局大邻域搜索）替代静态常驻常数池，以在 60-bit 随机目标区间进一步逼近信息论下界。
+
+\end{document}
